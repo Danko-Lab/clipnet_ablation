@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import tqdm
+from scipy.spatial.distance import jensenshannon
 
 try:
     from qtl_filters import (
@@ -236,6 +237,16 @@ def parse_args():
             "Allow prediction rows to be matched to allele-matrix SNP columns by "
             "order when stored sequence IDs do not match SNP IDs. Requires equal "
             "prediction-row and SNP counts."
+        ),
+    )
+    parser.add_argument(
+        "--qtl_selection_metric",
+        choices=["fold_macro", "fold_mean", "pooled_folds"],
+        default="fold_mean",
+        help=(
+            "Training-fold QTL metric used for the nested epoch-selection "
+            "diagnostic in --mode folds. The selected epoch is evaluated on "
+            "the fold-0 ensemble chromosome remainder."
         ),
     )
     parser.add_argument(
@@ -916,6 +927,24 @@ def l2_score(x, y):
     return np.sqrt(np.sum(np.square(x - y), axis=1).astype(np.float32))
 
 
+def quantity_effect(x, y):
+    """Unsigned difference in total predicted/observed counts between alleles,
+    isolating the quantity-head contribution to the L2 effect size from
+    profile shape."""
+    return np.abs(np.asarray(x, dtype=np.float64) - np.asarray(y, dtype=np.float64))
+
+
+def shape_jsd_effect(x, y):
+    """Jensen-Shannon distance between two alleles' profile shapes (each row
+    renormalized to sum to 1), isolating the profile-shape contribution to
+    the L2 effect size from the quantity scale."""
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    x_shape = x / (x.sum(axis=1, keepdims=True) + PROFILE_PSEUDOCOUNT)
+    y_shape = y / (y.sum(axis=1, keepdims=True) + PROFILE_PSEUDOCOUNT)
+    return jensenshannon(x_shape, y_shape, axis=1).astype(np.float32)
+
+
 def log_l2_values(values):
     values = np.asarray(values, dtype=np.float64)
     return np.where(values >= 0, np.log(values + L2_LOG_PSEUDOCOUNT), np.nan)
@@ -1072,15 +1101,15 @@ def load_or_calculate_scores(
 
     import joblib
 
-    pred = joblib.load(pred_fp)[0]
+    pred_tracks, pred_quantities = joblib.load(pred_fp)
     score_snps = [
         snp
         for snp in snps
-        if snp in pred
-        and pred[snp][0] is not None
-        and pred[snp][1] is not None
-        and np.asarray(pred[snp][0]).size
-        and np.asarray(pred[snp][1]).size
+        if snp in pred_tracks
+        and pred_tracks[snp][0] is not None
+        and pred_tracks[snp][1] is not None
+        and np.asarray(pred_tracks[snp][0]).size
+        and np.asarray(pred_tracks[snp][1]).size
     ]
     if len(score_snps) != len(snps):
         logging.warning(
@@ -1091,11 +1120,17 @@ def load_or_calculate_scores(
     if not score_snps:
         raise ValueError(f"No eligible SNP predictions remain in {pred_fp}.")
     pred_ref = pd.DataFrame(
-        {snp: np.mean(pred[snp][0], axis=0) for snp in score_snps}
+        {snp: np.mean(pred_tracks[snp][0], axis=0) for snp in score_snps}
     ).transpose()
     pred_alt = pd.DataFrame(
-        {snp: np.mean(pred[snp][1], axis=0) for snp in score_snps}
+        {snp: np.mean(pred_tracks[snp][1], axis=0) for snp in score_snps}
     ).transpose()
+    pred_quantity_ref = pd.Series(
+        {snp: np.mean(pred_quantities[snp][0]) for snp in score_snps}
+    )
+    pred_quantity_alt = pd.Series(
+        {snp: np.mean(pred_quantities[snp][1]) for snp in score_snps}
+    )
     scores = pd.DataFrame(
         {
             "expt": (
@@ -1112,6 +1147,32 @@ def load_or_calculate_scores(
     )
     scores["expt_log_l2"] = log_l2_values(scores["expt"].to_numpy())
     scores["pred_log_l2"] = log_l2_values(scores["pred"].to_numpy())
+    # Decompose the counts-scaled L2 effect into a quantity-only component
+    # (total predicted/observed counts per allele) and a shape-only component
+    # (Jensen-Shannon distance between row-normalized profiles), to check
+    # whether epoch-to-epoch noise in the combined L2 metric traces back to
+    # the quantity head rather than genuine profile-shape differences.
+    scores["pred_quantity_effect"] = quantity_effect(
+        pred_quantity_ref.loc[score_snps].to_numpy(),
+        pred_quantity_alt.loc[score_snps].to_numpy(),
+    )
+    scores["pred_shape_jsd"] = shape_jsd_effect(
+        pred_ref.to_numpy(), pred_alt.to_numpy()
+    )
+    # expt_ref/expt_alt are None when scoring against canonical archived L2
+    # targets (--experimental_l2_archive), which only provides the combined
+    # scalar L2 value, not the underlying tracks needed to decompose it.
+    if expt_ref is not None and expt_alt is not None:
+        scores["expt_quantity_effect"] = quantity_effect(
+            expt_ref.loc[score_snps].sum(axis=1).to_numpy(),
+            expt_alt.loc[score_snps].sum(axis=1).to_numpy(),
+        )
+        scores["expt_shape_jsd"] = shape_jsd_effect(
+            expt_ref.loc[score_snps].to_numpy(), expt_alt.loc[score_snps].to_numpy()
+        )
+    else:
+        scores["expt_quantity_effect"] = np.nan
+        scores["expt_shape_jsd"] = np.nan
     qtl_index = qtl_coord.set_index("snps")
     scores["chrom"] = qtl_index.loc[scores.index, "chrom"]
     scores["start"] = qtl_index.loc[scores.index, "start"]
@@ -1321,6 +1382,75 @@ def score_best_per_fold_legacy_composite(
     return row
 
 
+def fold_selection_score(args, epoch, fold_scores):
+    if not fold_scores:
+        return np.nan
+    if args.qtl_selection_metric == "pooled_folds":
+        pooled_row = score_fold_epoch_pooled(args, epoch, fold_scores)
+        return (
+            pooled_row["log_l2_pearson"]
+            if pooled_row is not None
+            else np.nan
+        )
+
+    fold_rows = [
+        summarize_scores(args, epoch, scores, fold, "fold")
+        for fold, scores in fold_scores.items()
+        if str(fold) != "0"
+    ]
+    fold_rs = np.asarray(
+        [
+            row["log_l2_pearson"]
+            for row in fold_rows
+            if np.isfinite(row["log_l2_pearson"])
+        ],
+        dtype=np.float64,
+    )
+    if fold_rs.size == 0:
+        return np.nan
+    if args.qtl_selection_metric == "fold_mean":
+        return float(np.mean(fold_rs))
+    return float(
+        np.tanh(np.mean(np.arctanh(np.clip(fold_rs, -1 + 1e-12, 1 - 1e-12))))
+    )
+
+
+def score_train_fold_selected_fold0_ensemble(
+    args, epochs, folds, snps, expt_ref, expt_alt, qtl_coord
+):
+    candidates = []
+    for epoch in epochs:
+        fold_scores = load_fold_epoch_scores(args, epoch, folds, snps)
+        selection_score = fold_selection_score(args, epoch, fold_scores)
+        if np.isfinite(selection_score):
+            candidates.append((selection_score, epoch, fold_scores))
+    if not candidates:
+        return None
+
+    selection_score, selected_epoch, selected_fold_scores = max(
+        candidates, key=lambda candidate: candidate[0]
+    )
+    fold0_row = score_fold0_epoch_ensemble(
+        args,
+        selected_epoch,
+        selected_fold_scores,
+        snps,
+        expt_ref,
+        expt_alt,
+        qtl_coord,
+    )
+    if fold0_row is None:
+        return None
+
+    fold0_row = dict(fold0_row)
+    fold0_row["aggregation"] = "train_fold_selected_fold0_ensemble"
+    fold0_row["epoch"] = np.nan
+    fold0_row["selected_epoch"] = selected_epoch
+    fold0_row["selection_metric"] = args.qtl_selection_metric
+    fold0_row["selection_log_l2_pearson"] = selection_score
+    return fold0_row
+
+
 def score_fold_epoch_pooled_with_fold0_ensemble(
     args, epoch, fold_scores, snps, expt_ref, expt_alt, qtl_coord
 ):
@@ -1430,6 +1560,11 @@ def run_score(args):
             )
             if best_legacy_row is not None:
                 summary_rows.append(best_legacy_row)
+        train_selected_fold0_row = score_train_fold_selected_fold0_ensemble(
+            args, epochs, folds, snps, expt_ref, expt_alt, qtl_coord
+        )
+        if train_selected_fold0_row is not None:
+            summary_rows.append(train_selected_fold0_row)
 
     out_fp = summary_path(args)
     out_fp.parent.mkdir(parents=True, exist_ok=True)

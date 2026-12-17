@@ -314,6 +314,7 @@ def calculate_metrics(profile, quantity, observed):
     observed_quantity = observed_clipped.sum(axis=1)
 
     return {
+        "n_loci": len(profile_pearson),
         "profile_pearson_median": profile_pearson.median(),
         "profile_pearson_mean": profile_pearson.mean(),
         "profile_pearson_std": profile_pearson.std(),

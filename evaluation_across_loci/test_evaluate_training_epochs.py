@@ -2,13 +2,22 @@ import unittest
 import sys
 import types
 
-scipy = types.ModuleType("scipy")
-scipy_spatial = types.ModuleType("scipy.spatial")
-scipy_spatial_distance = types.ModuleType("scipy.spatial.distance")
-scipy_spatial_distance.jensenshannon = lambda *args, **kwargs: 0
-scipy_stats = types.ModuleType("scipy.stats")
-scipy_stats.pearsonr = lambda *args, **kwargs: (0, 1)
-scipy_stats.spearmanr = lambda *args, **kwargs: (0, 1)
+try:
+    import scipy.spatial.distance  # noqa: F401
+    import scipy.stats  # noqa: F401
+except ImportError:
+    scipy = types.ModuleType("scipy")
+    scipy_spatial = types.ModuleType("scipy.spatial")
+    scipy_spatial_distance = types.ModuleType("scipy.spatial.distance")
+    scipy_spatial_distance.jensenshannon = lambda *args, **kwargs: 0
+    scipy_stats = types.ModuleType("scipy.stats")
+    scipy_stats.pearsonr = lambda *args, **kwargs: (0, 1)
+    scipy_stats.spearmanr = lambda *args, **kwargs: (0, 1)
+    sys.modules.setdefault("scipy", scipy)
+    sys.modules.setdefault("scipy.spatial", scipy_spatial)
+    sys.modules.setdefault("scipy.spatial.distance", scipy_spatial_distance)
+    sys.modules.setdefault("scipy.stats", scipy_stats)
+
 tensorflow = types.ModuleType("tensorflow")
 tensorflow.config = types.SimpleNamespace(
     set_visible_devices=lambda *args, **kwargs: None,
@@ -20,10 +29,6 @@ tensorflow.config = types.SimpleNamespace(
 clipnet = types.ModuleType("clipnet")
 clipnet.utils = types.SimpleNamespace()
 
-sys.modules.setdefault("scipy", scipy)
-sys.modules.setdefault("scipy.spatial", scipy_spatial)
-sys.modules.setdefault("scipy.spatial.distance", scipy_spatial_distance)
-sys.modules.setdefault("scipy.stats", scipy_stats)
 sys.modules.setdefault("tensorflow", tensorflow)
 sys.modules.setdefault("clipnet", clipnet)
 

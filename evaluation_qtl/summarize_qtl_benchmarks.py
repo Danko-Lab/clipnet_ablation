@@ -26,6 +26,7 @@ AGGREGATION_COLUMNS = {
     "best_per_fold_pooled": "best_per_fold_pooled_r",
     "best_per_fold_fold0_ensemble": "best_per_fold_fold0_ensemble_r",
     "best_per_fold_legacy_composite": "best_per_fold_legacy_composite_r",
+    "train_fold_selected_fold0_ensemble": "train_fold_selected_fold0_ensemble_r",
 }
 DIAGNOSTIC_COLUMNS = (
     "fold_log_l2_pearson_median",
@@ -37,6 +38,11 @@ DIAGNOSTIC_COLUMNS = (
     "low_fold_correlation_threshold",
     "pred_log_l2_fold_mean_sd",
     "pred_log_l2_fold_std_sd",
+)
+SELECTION_COLUMNS = (
+    "selected_epoch",
+    "selection_metric",
+    "selection_log_l2_pearson",
 )
 FOLD_SUMMARY_COLUMNS = (
     "fold_mean_r",
@@ -72,6 +78,14 @@ def parse_args():
         "--no_plots",
         action="store_true",
         help="Write the aggregate table without importing Matplotlib.",
+    )
+    parser.add_argument(
+        "--no_stats",
+        action="store_true",
+        help=(
+            "Skip the best-checkpoint model comparison table "
+            "(paired test across matched folds)."
+        ),
     )
     return parser.parse_args()
 
@@ -170,6 +184,13 @@ def aggregate_summary(summary, label, path):
             record[output_column] = (
                 row["log_l2_pearson"] if row is not None else np.nan
             )
+        selected = first_aggregation(group, "train_fold_selected_fold0_ensemble")
+        for column in SELECTION_COLUMNS:
+            record[f"train_fold_{column}"] = (
+                selected[column]
+                if selected is not None and column in selected.index
+                else np.nan
+            )
         record.update(fold_summary(group))
 
         macro = first_aggregation(group, "fold_macro")
@@ -214,6 +235,97 @@ def load_aggregate(specs):
     ).reset_index(drop=True)
 
 
+def extract_fold_values(summary, label, path):
+    required = {"aggregation", "log_l2_pearson"}
+    missing = required - set(summary.columns)
+    if missing:
+        raise ValueError(f"{path} is missing required columns: {sorted(missing)}")
+
+    folds = summary[summary["aggregation"] == "fold"]
+    if folds.empty or "fold" not in folds.columns:
+        return []
+
+    records = []
+    for _, row in folds.iterrows():
+        value = row["log_l2_pearson"]
+        if pd.isna(value) or pd.isna(row["fold"]):
+            continue
+        records.append(
+            {
+                "label": label,
+                "qtl": infer_qtl(path),
+                "benchmark": infer_benchmark(path),
+                "epoch": (
+                    int(row["epoch"])
+                    if "epoch" in row.index and pd.notna(row["epoch"])
+                    else np.nan
+                ),
+                "fold": row["fold"],
+                "log_l2_pearson": float(value),
+            }
+        )
+    return records
+
+
+def load_fold_values(specs):
+    records = []
+    for spec in specs:
+        label, path = parse_summary_spec(spec)
+        if not path.exists():
+            raise FileNotFoundError(f"Benchmark summary does not exist: {path}")
+        records.extend(extract_fold_values(pd.read_csv(path), label, path))
+    return pd.DataFrame(
+        records, columns=["label", "qtl", "benchmark", "epoch", "fold", "log_l2_pearson"]
+    )
+
+
+def fisher_z(r):
+    return np.arctanh(np.clip(np.asarray(r, dtype=float), -0.999999, 0.999999))
+
+
+def compare_best_models(fold_values):
+    """Pairwise paired-t-test comparison of best-checkpoint QTL performance.
+
+    Compares per-fold log-L2 Pearson correlations (Fisher z-transformed)
+    between every pair of labels present in the best-model benchmark, matched
+    by fold so each model is scored on the same held-out fold.
+    """
+    from scipy import stats
+
+    best = fold_values[fold_values["benchmark"] == "best_model"]
+    if best.empty:
+        return pd.DataFrame()
+
+    rows = []
+    for qtl, qtl_group in best.groupby("qtl", sort=False):
+        pivot = qtl_group.pivot_table(
+            index="fold", columns="label", values="log_l2_pearson"
+        )
+        labels = list(pivot.columns)
+        for i, label_a in enumerate(labels):
+            for label_b in labels[i + 1 :]:
+                paired = pivot[[label_a, label_b]].dropna()
+                if len(paired) < 2:
+                    continue
+                t_stat, p_value = stats.ttest_rel(
+                    fisher_z(paired[label_a]), fisher_z(paired[label_b])
+                )
+                rows.append(
+                    {
+                        "qtl": qtl,
+                        "model_a": label_a,
+                        "model_b": label_b,
+                        "n_folds": len(paired),
+                        "mean_r_a": paired[label_a].mean(),
+                        "mean_r_b": paired[label_b].mean(),
+                        "mean_diff_r": (paired[label_a] - paired[label_b]).mean(),
+                        "paired_t_stat": t_stat,
+                        "paired_t_pvalue": p_value,
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
 def import_pyplot():
     try:
         import matplotlib
@@ -246,6 +358,7 @@ def plot_best_models(data, output_dir, prefix, title, plt):
         ("fold_standardized_pooled_r", "Fold-standardized"),
         ("pooled_folds_r", "Pooled folds"),
         ("fold0_ensemble_r", "Fold 0 ensemble"),
+        ("train_fold_selected_fold0_ensemble_r", "Train-selected fold 0"),
         ("legacy_composite_r", "Legacy composite"),
         ("best_per_fold_legacy_composite_r", "Best-per-fold composite"),
     ]
@@ -281,6 +394,13 @@ def plot_epochs(data, output_dir, prefix, title, plt):
         return []
 
     plots = [
+        (
+            "fold0_ensemble",
+            "fold0_ensemble_r",
+            "Held-out fold-0 ensemble log-L2 Pearson",
+            "Fold 0 ensemble",
+            False,
+        ),
         (
             "legacy_composite",
             "legacy_composite_r",
@@ -423,6 +543,24 @@ def main():
     table_path = args.output_dir / f"{args.output_prefix}_stats.csv"
     data.to_csv(table_path, index=False, float_format="%.6g")
     print(f"Saved aggregate statistics to {table_path}")
+
+    if not args.no_stats:
+        fold_values = load_fold_values(args.summaries)
+        try:
+            comparison = compare_best_models(fold_values)
+        except ImportError:
+            print(
+                "Skipping best-checkpoint model comparison: SciPy is required "
+                "(rerun with --no_stats to silence this)."
+            )
+            comparison = pd.DataFrame()
+        if not comparison.empty:
+            comparison_path = (
+                args.output_dir / f"{args.output_prefix}_best_model_comparison.csv"
+            )
+            comparison.to_csv(comparison_path, index=False, float_format="%.6g")
+            print(f"Saved best-checkpoint model comparison to {comparison_path}")
+            print(comparison.to_string(index=False))
 
     if args.no_plots:
         return

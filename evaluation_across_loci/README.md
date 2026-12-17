@@ -6,6 +6,26 @@ This directory contains notebooks for plotting prediction performance of the abl
 
 `personalized_v_reference_predictions.ipynb` generates figure panels doing paired comparisons (CLIPNET(X) vs CLIPNET_reference(X)) of the personalized and reference-trained CLIPNET models.
 
+`compare_best_models.py` builds a small side-by-side table of `evaluate_best_model.py`
+summaries for CLIPNET, the average-genome model, and the reference-trained model:
+
+```bash
+python evaluation_across_loci/compare_best_models.py \
+  clipnet=../predictions/clipnet_best.csv \
+  mean_model=../predictions/mean_best.csv \
+  ref_model=../predictions/ref_best.csv \
+  --output_dir ../predictions
+```
+
+If every input summary reports `n_loci` (added to `evaluate_best_model.py`'s
+output; older summaries won't have it), the script also runs an approximate
+Welch's t-test comparing `profile_pearson` between each pair of models and
+writes it to `{output_prefix}_profile_pearson_ttest.csv`. The per-locus values
+are actually paired across models (same held-out loci), but the aggregate
+summary CSVs only retain the mean/std/n, so this is a conservative unpaired
+approximation. Rerun `evaluate_best_model.py` to regenerate summaries with
+`n_loci` before expecting the significance test.
+
 Below I've sketched out how to generate these predictions, but this mess of a codebase should be rewritten to directly reference our Zenodo accessions.
 
 ## Prediction commands

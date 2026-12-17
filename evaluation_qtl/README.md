@@ -84,24 +84,63 @@ Repeat with `--qtl diqtl`. The command rewrites the published summary CSV and
 prints the fold macro, standardized pooled, ordinary pooled, calibration
 penalty, and usable-fold count.
 
+## Quantity/shape decomposition of the L2 effect size
+
+The counts-scaled L2 effect size (`l2_score` in `benchmark_epoch_checkpoints.py`)
+is the Euclidean distance between the two alleles' full predicted or observed
+profiles, each already scaled by the model's separately predicted total
+quantity. That conflates two sources of variation: the quantity head's own
+(often noisy, especially early in training) scalar output, and genuine
+differences in profile shape between alleles. `epoch_*_l2_scores.csv.gz` (and
+the equivalent best-model/published-model score files) now also include:
+
+- `pred_quantity_effect` / `expt_quantity_effect`: `|quantity_ref - quantity_alt|`,
+  isolating the quantity-head contribution to the effect size.
+- `pred_shape_jsd` / `expt_shape_jsd`: Jensen-Shannon distance between the two
+  alleles' row-normalized (quantity-independent) profile shapes.
+
+These are useful for diagnosing whether epoch-to-epoch noise in the combined
+L2 metric traces back to quantity-head instability rather than the profile
+shape itself. Rerunning scoring with `--skip_existing` will **not** add these
+columns to score files generated before this change; delete or move existing
+`*_l2_scores.csv.gz` files first to force recomputation.
+
 ## Fold-calibrated summaries
 
 Fold-mode scoring for best-model, epoch-checkpoint, and published-model
 benchmarks also writes:
 
+- `fold0_ensemble`: the fold-averaged model prediction on the fold-0
+  chromosome remainder (`chr9`, `chr13`, `chr20`, and `chr21`). This is the
+  clearest epoch-by-epoch held-out QTL curve when responding to reviewer
+  questions about QTL performance over training.
 - `fold_macro`: the primary model-comparison statistic, using an equal-fold
   Fisher average of held-out fold log-L2 Pearson correlations.
+- `fold_mean`: available in aggregate reports as the arithmetic mean of
+  per-fold log-L2 Pearson correlations, with SEM. This is useful as an
+  intuitive training-fold checkpoint-selection diagnostic.
 - `fold_standardized_pooled`: z-scores observed and predicted log-L2 values
   within each held-out fold before pooling, removing fold-specific offsets and
   scales.
 - `pooled_folds`: retains sensitivity to cross-fold calibration.
 - `legacy_composite`: retains manuscript comparability by adding the fold-0
   ensemble remainder.
+- `train_fold_selected_fold0_ensemble`: for epoch-checkpoint benchmarks, selects
+  one epoch using training-fold QTL performance and evaluates that same epoch on
+  the fold-0 ensemble remainder. The default selector is `fold_mean`; override
+  with `--qtl_selection_metric fold_macro` or `--qtl_selection_metric
+  pooled_folds`.
 
 The summary includes fold median, IQR, minimum, folds below `r=0.2`,
 across-fold prediction calibration variability, and
 `calibration_penalty = fold_standardized_pooled - pooled_folds`. These rows use
 folds 1-9 only; fold 0 is never included in the fold-calibrated statistics.
+
+For reviewer-response analyses of QTL performance as a function of training
+epoch, use `fold0_ensemble` as the primary curve and `fold_mean`/`fold_macro` as
+training-fold diagnostics. Treat `best_per_fold_*` rows as oracle diagnostics
+only; they choose checkpoints using each held-out fold's own QTL scores and are
+therefore not appropriate as headline performance estimates.
 
 ## Aggregate reports and plots
 
@@ -121,6 +160,52 @@ The aggregate table has one row per model checkpoint or training epoch. It
 places `fold_macro`, fold-standardized pooled, pooled-fold, and legacy
 correlations in adjacent columns along with fold stability and calibration
 diagnostics. Use `--no_plots` when Matplotlib is unavailable.
+
+The command also writes `{output_prefix}_best_model_comparison.csv`: a small
+table comparing best-checkpoint (validation-loss selected) QTL performance
+across every pair of labeled models, e.g. `clipnet` (personal genome +
+personal readout), `mean_model` (average genome + personal readout), and
+`ref_model` (reference genome). For each pair, per-fold log-L2 Pearson
+correlations are Fisher z-transformed and compared with a paired t-test
+matched by fold, reporting `mean_r_a`, `mean_r_b`, `mean_diff_r`,
+`paired_t_stat`, and `paired_t_pvalue`. This requires `best_model_*` summary
+inputs with per-fold rows (fold mode) and SciPy; use `--no_stats` to skip it.
+
+## Composite score comparison across models
+
+`compare_composite_qtl_models.py` compares the manuscript-reported
+**composite** log-L2 Pearson correlation (fold-heldout predictions stitched
+with the ensemble remainder — see "Fold-calibrated summaries" above) across
+two or more labeled models, using whichever data source applies to each:
+
+- `--published_archive LABEL=PATH`: the official `qtl_analysis.tar.gz` from
+  [Zenodo record 10597358](https://zenodo.org/records/10597358) (the CLIPNET
+  manuscript's own archived per-SNP scores).
+- `--headerless_composite LABEL=PATH`: a single header-less `(snp, expt,
+  pred)` file, as deposited for the reference-trained ablation model in
+  `qtl_metrics.tar` on [Zenodo record
+  14037356](https://zenodo.org/records/14037356).
+- `--split_composite LABEL=ENSEMBLE_PATH:FOLD_DIR`: a
+  `benchmark_best_model.py`-style output tree — one ensemble score CSV plus a
+  directory of `best_model_fold_*_l2_scores.csv.gz` files to stitch.
+
+```bash
+python evaluation_qtl/compare_composite_qtl_models.py \
+  --qtl tiqtl \
+  --published_archive clipnet=qtl_analysis.tar.gz \
+  --headerless_composite ref_model=qtl_metrics/tiqtl/tiqtls_l2_scores_ref_model.csv.gz \
+  --split_composite mean_model=predictions/.../best_model_l2_scores.csv.gz:predictions/.../folds/scores_published_l2 \
+  --output_dir predictions/revision_qtl_predictions
+```
+
+Because every model is scored against the same experimental SNP set (the
+script verifies observed values agree across sources before comparing), the
+correlations are compared pairwise with **Williams' (1959) t-test** for two
+dependent, overlapping correlations that share one variable — using the
+correlation between the two models' own predictions rather than assuming
+independence. This is a stronger, exact test than the unpaired Fisher
+z-approximation used elsewhere in this README when per-SNP data isn't
+available for every model being compared.
 
 ## Retrained-model diagnostics
 
